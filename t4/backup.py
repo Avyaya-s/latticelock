@@ -51,6 +51,7 @@ from typing import Callable, Iterator
 
 from t4.node.common import NodeError, canonical, check_text, check_time
 from t4.node.state import FileStore, atomic_write, file_lock
+from t4.persistence import encode, decode
 
 BACKUP_NAME = re.compile(r"backup-(\d{8,})\.json")  # 8 digits are the minimum, not a ceiling
 REMOVAL_SETS = ("revoked_devices", "revoked_actors", "revoked_keys", "removed_grants")
@@ -165,16 +166,16 @@ class Vault:
         if (vault.key_dir / "vault.key").exists():
             raise BackupError("vault already exists")
         key = secrets.token_bytes(32)
-        atomic_write(vault.key_dir / "vault.key", key)
+        atomic_write(vault.key_dir / "vault.key", encode(vault.key_dir / "vault.key", key))
         if encrypt:
             fresh = secrets.token_bytes(32)
             if key_wrap is not None:  # only the keystore-protected blob reaches the disk
                 atomic_write(vault.key_dir / WRAPPED_KEY_NAME, key_wrap(fresh))
             else:
                 atomic_write(vault.key_dir / ENCRYPTION_KEY_NAME, fresh)
-        atomic_write(vault.key_dir / "ledger.json", _seal(key, LEDGER_LABEL, {
+        vault._save_ledger(key, {
             "subject": subject, "last_backup_id": 0, "encrypted": bool(encrypt),
-            "removals": {name: {} for name in REMOVAL_SETS}, "rotations": {}}))
+            "removals": {name: {} for name in REMOVAL_SETS}, "rotations": {}})
         return vault
 
     @contextmanager
@@ -184,9 +185,9 @@ class Vault:
             raise BackupError("vault key directory is missing")
         with file_lock(self.key_dir / "vault.lock"):
             try:
-                key = (self.key_dir / "vault.key").read_bytes()
-                data = (self.key_dir / "ledger.json").read_bytes()
-            except OSError:
+                key = decode(self.key_dir / "vault.key", (self.key_dir / "vault.key").read_bytes())
+                data = decode(self.key_dir / "ledger.json", (self.key_dir / "ledger.json").read_bytes())
+            except (OSError, ValueError):
                 raise BackupError("vault key or ledger is missing") from None
             if len(key) != 32:
                 raise BackupError("vault key is damaged")
@@ -213,7 +214,8 @@ class Vault:
         return key
 
     def _save_ledger(self, key: bytes, ledger: dict) -> None:
-        atomic_write(self.key_dir / "ledger.json", _seal(key, LEDGER_LABEL, ledger))
+        path = self.key_dir / "ledger.json"
+        atomic_write(path, encode(path, _seal(key, LEDGER_LABEL, ledger)))
 
     def record_removal(self, set_name: str, item: str, at: float) -> None:
         if set_name not in REMOVAL_SETS:

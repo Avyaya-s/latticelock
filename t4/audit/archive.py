@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 from pathlib import Path
 
 from t4.audit.log import (ANCHOR_TYPE, CHECKPOINT_NAME, LOG_NAME, PUBLIC_KEY_NAME, SEGMENT_NAME, AuditError,
@@ -84,6 +85,23 @@ def archive(log_dir: str | Path, archive_dir: str | Path) -> dict:
         log = AuditLog(live, None)
         anchor = log.anchor()  # raises on a forged anchor: never build on one
         last = _last_line(live / LOG_NAME)
+        if existing and last is not None:
+            # Publication may have completed just before the process stopped,
+            # while the live anchor still names the preceding segment.
+            candidate = existing[-1]
+            try:
+                pending = json.loads((candidate / NEXT_ANCHOR).read_bytes())
+                saved_pin = json.loads((candidate / "pin.json").read_bytes())
+                from t4.crypto import sig
+                valid = sig.verify(signer.public_key, anchor_message(pending), bytes.fromhex(pending["sig"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                valid = False
+            if (valid and pending["seq"] == last["seq"] and pending["hash"] == last["hash"]
+                    and pending["segment"] > (anchor["segment"] if anchor else 0)):
+                if not verify_log(candidate, saved_pin, signer.public_key).ok:
+                    raise AuditError("published archive failed verification")
+                _write_atomically(live / SEGMENT_NAME, (candidate / NEXT_ANCHOR).read_bytes())
+                anchor = log.anchor()
         if anchor and last is not None and last["seq"] == anchor["seq"] and last["hash"] == anchor["hash"]:
             # Interrupted after step 3: the anchor is in place, the archived entries are still here.
             _write_atomically(live / CHECKPOINT_NAME, b"")
@@ -100,7 +118,10 @@ def archive(log_dir: str | Path, archive_dir: str | Path) -> dict:
         raise AuditError("the log failed verification; nothing was moved")
     pin = dict(head, public_key=signer.public_key.hex())
     number = int(SEGMENT_DIR.fullmatch(existing[-1].name).group(1)) + 1 if existing else 1
-    folder = archive_root / f"segment-{number:06d}"
+    destination = archive_root / f"segment-{number:06d}"
+    # Interrupted copies are never enumerated as committed segments. Preserve
+    # them for operator inspection; retry can build a fresh independent copy.
+    folder = archive_root / f".pending-{number:06d}-{secrets.token_hex(8)}"
 
     # The watermark and once-identities of everything in this segment (iter_entries takes the
     # lock itself); the locked block below confirms nothing was appended since.
@@ -144,6 +165,9 @@ def archive(log_dir: str | Path, archive_dir: str | Path) -> dict:
         body["sig"] = signer.sign(anchor_message(body)).hex()
         encoded = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
         _write_atomically(folder / NEXT_ANCHOR, encoded)
+        folder.rename(destination)
+        _fsync_directory(archive_root)
+        folder = destination
         _write_atomically(live / SEGMENT_NAME, encoded)
 
         # Step 4: only now empty the live files.

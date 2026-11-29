@@ -554,9 +554,19 @@ export default function LivePanel({ snapshot, refresh, reset }: Props) {
           {button("Run session demo: loss, reordering, restart", () =>
             action("Session", { name: "session" }),
           )}
+          {button("Send through persistent session", () =>
+            action("Persistent session", {
+              name: "session_message",
+              sender: actor,
+              recipient: to,
+              text: message,
+            }),
+          )}
           <p className="live-note">
-            ML-KEM-768 and ChaCha20-Poly1305 encrypt it, ML-DSA-65 signs it. Not
-            forward secret. The judged adapter does not use this.
+            ML-KEM-768 and ChaCha20-Poly1305 encrypt messages; ML-DSA-65 signs
+            them. Persistent sessions delete delivered prekey secrets and resume
+            pending delivery after restart. These application features are
+            separate from the judged adapter.
           </p>
         </fieldset>
       </div>

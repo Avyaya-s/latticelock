@@ -1,0 +1,213 @@
+Latticelock/Yugaantar feature completion audit
+28 November 2026
+Revision: main, 6342f303c1188af56002f56e84dc490aae36579b
+
+Verdict: all 13 requests have not been completed. Items 3, 4 and 6 are implemented
+for the requested scope. The others contain partial implementations, deployment
+gaps, or prototype behavior. Several new components have reproducible regressions.
+
+No application source or GitHub Actions workflow was changed during this audit.
+The tracked workflow .github/workflows/tests.yml remains intact. Only audit
+artifacts were added; the frontend build was regenerated for validation.
+
+FEATURE-BY-FEATURE FINDINGS
+
+1. First checkpoint and timed signing: PARTIAL.
+   t4/audit/log.py:908-934 signs entry 1 and every 16th entry, and checks elapsed
+   time when another entry is appended. There is no independent periodic signer.
+   A quiet unsigned tail remains unsigned indefinitely unless another append or
+   explicit head/pin occurs. The probe wrote two entries, advanced the supplied
+   clock by ten minutes, and observed two entries signed only through entry 1.
+   Add a real lifecycle owner/timer and shutdown flushing or finalize each short
+   adapter process appropriately. Retain the existing first-entry checkpoint.
+
+2. External durable console pins: PARTIAL; original shutdown problem remains.
+   tools/bridge.py:457 and :514 write valid pin files outside individual log
+   directories but inside Workspace.base. The default base is temporary and
+   close() at :127 deletes it. start() at :134 clears the workspace too.
+   A probe created six pins and confirmed their directory vanished on close.
+   An explicit workspace also cannot be reopened: the constructor refuses a
+   nonempty directory. Add separately persistent pins and supported resume.
+
+3. Grants and alerts in console snapshots/Overview: IMPLEMENTED.
+   tools/bridge.py:snapshot supplies grants/alerts; frontend/src/snapshot.ts
+   validates them; frontend/src/console/Console.tsx:710 and :732 render them.
+   Snapshot compatibility is preserved through optional input collections.
+   Integration and frontend tests cover the addition.
+
+4. README repository rename: IMPLEMENTED.
+   README.md:31 uses MadhurSikarwar/latticelock.git and :33 says cd latticelock.
+   Other documentation claims still need reconciliation as described below.
+
+5. Reject a repeated protected_read challenge: PARTIAL / OPT-IN.
+   t4/service.py:416 implements TRACK4_CHALLENGE_POLICY=once and persists a hash
+   before producing a proof. It is off by default and enabled by the bridge.
+   t4/identity.py:170 retains only the newest 10,000; older challenges can be used
+   again in the same generation after eviction. A new setup resets the registry.
+   The official local validator does not call protected_read at all; its source
+   says so at Track-4-Toolkit/validate.py:5. Both default and strict-mode validator
+   runs pass, but that says nothing about hidden judging challenges. Keep judging
+   compatibility and specify/enforce a stronger production replay lifetime.
+
+6. Revoke a single key version: IMPLEMENTED.
+   t4/node/authority.py:248 implements Authority.revoke_key; signed lists carry
+   revoked versions; t4/node/freshness.py retains them; t4/node/request.py:74
+   denies them; backup restore applies the removal ledger. The console exposes
+   the operation and integration tests exercise propagation, restore and rotation.
+   UI improvement: distinguish an enrolled device with no usable key from one
+   that can currently authenticate. Its snapshot can still say active.
+
+7. Cross-session lateral movement recall: PARTIAL.
+   Slow same-correlation flows are now chained for up to 600 seconds. Contrary
+   to a blanket statement that single denials are missed, two single denials at
+   different unexpected services within one session DO raise an alert today.
+   The default t4/detect/config.py:47 still groups by actor plus session_id.
+   Changing the session on each step produced zero alerts in the probe.
+   Node export places a verified device ID in session_id, which helps that input
+   path, but generic incoming session churn remains a gap. Add stable verified
+   device provenance and a separate rule across sessions. Perfect results on the
+   project's own generated corpus do not establish recall on independent traffic.
+
+8. Windows permissions: PARTIAL AND INCOMPLETE.
+   Junction refusal exists. tools/windows_private.py:42 removes inherited ACEs
+   and grants the current user and SYSTEM, and the bridge invokes it.
+   Direct runtime directories still inherit permissions. The bridge tightens
+   its root only after it has written secrets. More seriously, an existing
+   explicit BUILTIN\Users read grant survives make_private: /grant:r changes only
+   the named principals and /inheritance:r does not remove other explicit grants.
+   The isolated ACL probe confirmed Users:(OI)(CI)(R) remained afterward.
+   Enforce a complete intended DACL before secrets are created and verify it.
+
+9. Caller authentication: PARTIAL LIBRARY/DEMO, NOT AN ENFORCED DEPLOYMENT.
+   t4/gateway.py verifies signatures, roles, actor binding, time and nonces.
+   Its supported forwarded operations are adapter operations. It does not expose
+   an authenticated authority dispatcher or deployable production transport.
+   tools/bridge.py:1000 still exposes direct adapter calls; :1001 exposes direct
+   authority actions. The bridge holds every synthetic caller's private key and
+   signs for whichever identity the browser selects. This demonstrates checks
+   but does not authenticate that browser operator. Production needs a separate
+   enforced front door, client-held credentials and authenticated transport.
+
+10. Encryption at rest and protected keys: PARTIAL BACKUP FEATURE ONLY.
+   t4/backup.py optionally encrypts backups with ChaCha20-Poly1305. The raw
+   encryption key is still written as vault.enc at :163. Encryption defaults
+   off; the bridge silently uses plaintext backups if cryptography is absent.
+   Live adapter/node state, file bodies, identity/prekey secrets and pending
+   session plaintext are not encrypted. No OS keystore/TPM/HSM integration was
+   found. Complete live encryption and a real external/protected key provider.
+
+11. Scalable storage: PARTIAL ARCHIVAL; SQLITE NOT IMPLEMENTED.
+   Both FileStore implementations still rewrite complete JSON documents.
+   t4/store.py and t4/node/state.py enforce 48 MiB write/64 MiB read limits.
+   No SQLite implementation was found. Revocation state still grows.
+   t4/audit/archive.py adds a real archive command and signed continuation anchor,
+   but it introduces the rollback regression below. Historical explain/find and
+   detector operations currently read only the live segment. A bounded log alone
+   does not address state-write cost, indexing, concurrency or capacity.
+
+12. Forward secrecy, delivery and sessions: PARTIAL DEMO, WITH DEFECTS.
+   demo/sessions.py provides signed one-time ML-KEM prekeys, logical deletion
+   after receipt, ACK/outbox/resend, reordering and reload from a JSON file.
+   It is optional, not a production transport, and has no ratchet or broader
+   post-compromise recovery. Plaintext/session secrets remain on disk.
+   Reproduced: an authentic ACK from a previous session clears a new session's
+   undelivered sequence-1 message; lost-ACK retries consume prekeys and stall;
+   two Receiver.load instances both deliver the same envelope. Add authenticated
+   session identities, transactional locked state and complete delivery recovery.
+
+13. Aigent application: PARTIAL PRIMITIVES AND CONSOLE INTEGRATION.
+   Signed reviewer decisions now exist in t4/gateway.py and are re-verifiable.
+   frontend/src/console/LivePanel.tsx supplies a gateway and reviewer demo.
+   Thus it would be inaccurate to say both subfeatures remain wholly absent.
+   No complete authenticated Aigent client/review lifecycle was found. The bridge
+   supplies the reviewer key; decisions can refer to arbitrary alert IDs; there
+   is no complete evidence-bound decision, durable alert-status/conflict workflow
+   connected through a production gateway. Complete that application integration.
+
+HIGHEST-PRIORITY REPRODUCED REGRESSIONS
+
+A. Archival can restore revoked access through a state-only rollback.
+   Sequence: setup owner; save state.json; revoke owner; confirm denial; archive
+   the audit log; restore only the old state.json. consistency.check then reports
+   checked=true with no problems, and read returns allow plus the synthetic body.
+   The signed anchor retains the old sequence/hash but no trusted epoch/generation.
+   newest_value searches only the empty live segment, losing the revocation floor.
+   Fix enforcement and consistency together; carry authenticated security metadata
+   across archival and validate crash/recovery/migration behavior.
+
+B. Verification can report success without comparing the outside pinned history.
+   Pin entry 1; archive through entry 2; verify live log against the old pin.
+   Result: ok=true, head_pinned=true, alongside the warning that the pinned entry
+   is in an archived segment and was not checked. The console can call this a pin
+   match. Add archive-aware continuity verification or an explicit incomplete
+   result; do not turn a skipped trust check into a successful comparison.
+
+C. Session replay/delivery correctness is weaker than its demonstration suggests.
+   ACK signatures lack session/message binding. Separate receiver instances have
+   no shared transaction lock. Lost ACK recovery is incomplete. These are distinct
+   from demo.messaging.FileReplayGuard, whose existing restart/concurrency guard
+   should be preserved. Test the new sessions layer with the same adversarial rigor.
+
+D. Windows privacy helper does not remove explicit broad access grants.
+   Preserve all platform workflows, but implement an allowlisted and verified
+   effective ACL before keys or plaintext are written. Test an actual second user.
+
+VALIDATION RUN ON THIS REVISION
+
+Windows, repository .venv Python 3.12.10. No implementation changes occurred
+between the runs and these findings.
+
+- Current tracked backend suite: 1,014 passed, 21 skipped, 64 subtests passed,
+  318.64 seconds. Command, with TRACK4_TOOLKIT set to the local toolkit path:
+    .venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider
+      --ignore=tests/security --tb=short
+  The ignored directory is the pre-existing UNTRACKED historical assessment
+  targeting c5, not a current-code test suite removed from the project. All
+  tracked tests, including tests/security_indep, were included. Skips are POSIX
+  checks on Windows and the POSIX-only branch of the Windows helper test.
+  Evidence: tmp/feature-audit-tracked-pytest.txt.
+
+- Bare pytest on the entire working tree fails collection because both security
+  directories contain test_independent.py without distinct import namespaces.
+  An importlib-mode attempt ran 1,068 passed, 21 skipped and two failed. One
+  failure targeted c5/track4_service.py; the other was a spawned-worker module
+  import failure in the polluted test environment. It is not evidence of those
+  failures on current main. Evidence: tmp/feature-audit-pytest.txt.
+
+- Official local validator: PASS in default mode and with challenge policy once.
+  It tests the lost-device contract, not protected_read or the new product goals.
+- scripts/check_all.py --skip-tests: static PASS, secrets tree/history PASS,
+  validator PASS; layout FAIL because Track-4-Toolkit exists inside the working
+  directory. The toolkit is untracked; no folders were moved or removed.
+- tools/selfattack.py: 251 passed, zero failed/skipped.
+- scripts/e2e_checks.py: 16 passed, zero failed.
+- Explicit toolkit differential checks: two passed (six unrelated tests deselected).
+- Frontend TypeScript check: PASS; frontend tests: 30 passed; production build: PASS.
+  The build required rerunning outside the filesystem sandbox after an access
+  restriction; it then completed successfully.
+- Synthetic isolated regression probes: tmp/feature_audit_probes.py and
+  tmp/feature-audit-probes.jsonl. The script records existing bad behavior;
+  a zero process exit is not an assertion that the security properties pass.
+- Linux/macOS final-revision behavior, Firefox/Safari/WebKit and screen readers
+  were not verified by this audit. Existing reduced-motion CSS/hooks were inspected.
+  RevocationLab initializes running from the motion preference once; changing the
+  preference after mount does not stop its already-running simulation timer.
+
+WHAT TO IMPROVE NEXT, IN ORDER
+
+1. Fix archive rollback and honest pin-continuity verification before relying on
+   archival operationally. Add permanent regression and crash tests.
+2. Fix session ACK/session binding, duplicate receipt, locking and lost-ACK recovery.
+3. Keep pins outside disposable workspaces and enforce Windows DACLs before writes.
+4. Make gateway authentication an enforced deployment boundary for all authority
+   commands, with caller-held keys; complete the reviewer application workflow.
+5. Add live encryption with protected key storage and transactional indexed storage.
+6. Add independent cross-session detector evaluation and browser/accessibility
+   validation. Extend the existing CI workflow with frontend and official-validator
+   jobs rather than removing any checks. Isolate historical assessment imports.
+7. Reconcile contradictory README claims, refresh exact-commit evidence and expand
+   the current minimal threat-model.json to cover the new deployment components.
+
+The ready-to-paste implementation request is in
+security_assessment/CLAUDE_COMPLETION_PROMPT.txt. It preserves every workflow,
+enumerates the gaps and provides concrete acceptance criteria for each item.

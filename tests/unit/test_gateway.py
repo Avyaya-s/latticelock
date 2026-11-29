@@ -128,3 +128,9 @@ def test_callers_are_rate_limited(world):
         world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": f"r{n}"}, nonce=f"n{n}")
     world["send"]("maya-app", "read", {"actor": "maya", "asset": "plan", "request_id": "over"}, nonce="over")
     assert rules(world)[-1] == "GW-RATE-LIMITED"
+
+def test_admin_can_rotate_but_user_cannot(world):
+    reply, _ = world['send']('ops', 'rotate', {'device_id': 'maya-phone'}, nonce='rotation-admin')
+    assert reply == {'forwarded': 'rotate'}
+    world['send']('maya-app', 'rotate', {'device_id': 'maya-phone'}, nonce='rotation-user')
+    assert rules(world)[-1] == 'GW-NOT-PERMITTED'

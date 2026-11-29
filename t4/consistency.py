@@ -38,7 +38,8 @@ def check(state_dir: Path) -> dict:
     """Compare the state's generation and epoch with the highest the audit log has recorded."""
     effective = locate_state_dir(state_dir)
     result = {"state_dir": str(effective), "problems": [], "checked": False}
-    if not (effective / "state.json").is_file():
+    from t4 import document_db
+    if not document_db.exists(effective / "state.json"):
         result["problems"].append("no state file: nothing to compare")
         return result
     try:

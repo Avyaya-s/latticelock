@@ -539,3 +539,69 @@ def test_secure_mode_keeps_the_backup_key_in_the_os_keystore(tmp_path):
     assert "OS keystore" in ws.act({"name": "backup"})["summary"]
     assert not (ws.base / "vault-key" / "vault.enc").exists()
     assert "restored" in ws.act({"name": "restore"})["summary"]
+
+def test_gateway_only_start_route_cannot_reset_state(ws, http_server):
+    ws.gateway_only = True
+    before = ws.world_id
+    try:
+        status, _, _ = fetch(http_server, 'POST', '/api/start', '{}', JSON)
+        assert status == 403 and ws.world_id == before
+    finally:
+        ws.gateway_only = False
+
+def test_persistent_workspace_resumes_without_reset(tmp_path):
+    base, pins = tmp_path / 'world', tmp_path / 'pins'
+    first = Workspace(base, pins_root=pins)
+    first.start()
+    first.act({'name': 'revoke_actor', 'actor': 'maya'})
+    first.act({'name': 'advance', 'seconds': 5})
+    first.pin({})
+    world_id = first.world_id
+    first.close()
+    second = Workspace(base, resume=True)
+    try:
+        assert second.world_id == world_id and second.offset == 5
+        assert second.pins_dir == pins / world_id
+        assert 'maya' in second.authority._record()['revoked_actors']
+        assert second.verify({})['summary'] == 'Every log verifies.'
+    finally:
+        second.close()
+
+
+def test_encrypted_sqlite_workspace_and_session_resume(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    from tools import keystore
+    if not keystore.available():
+        pytest.skip("requires OS keystore")
+    monkeypatch.setenv("LATTICELOCK_STORAGE", "sqlite")
+    base = tmp_path / "encrypted"
+    first = Workspace(base, pins_root=tmp_path / "pins", secure=True)
+    first.start()
+    action = {"name": "session_message", "sender": "maya", "recipient": "noor", "text": "unique-secret-text"}
+    sent = first.act(action)
+    first.act({"name": "backup"})
+    first.close()
+    assert (base / "adapter-state" / "state.sqlite3").exists()
+    from t4.persistence import MAGIC
+    assert (base / "conversations" / "maya-noor" / "sender.json").read_bytes().startswith(MAGIC)
+    monkeypatch.delenv("LATTICELOCK_STORAGE")
+    second = Workspace(base, resume=True)
+    try:
+        again = second.act(action)
+        assert sent["rows"][0] == again["rows"][0]
+        assert again["rows"][-1]["result"] == "text matches"
+        assert again["rows"][1]["result"] == "[]"
+        assert second.secure
+        assert "restored" in second.act({"name": "restore"})["summary"]
+    finally:
+        second.close()
+
+
+def test_secure_start_without_keystore_refuses_before_creating_state(tmp_path, monkeypatch):
+    from tools import keystore
+    monkeypatch.setattr(keystore, "available", lambda: False)
+    workspace = Workspace(tmp_path / "secure", pins_root=tmp_path / "pins", secure=True)
+    with pytest.raises(BridgeError, match="secure_mode_needs"):
+        workspace.start()
+    assert not (workspace.base / "adapter-state").exists()
+    assert not (workspace.base / "live-key.wrapped").exists()

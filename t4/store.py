@@ -56,6 +56,8 @@ from pathlib import Path
 from typing import Iterator
 
 from t4.api import IntegrityError, StoreBusyError, StoreFullError
+from t4.persistence import encode, decode
+from t4 import document_db
 
 STATE_FILE = "state.json"
 KEY_FILE = "state.key"
@@ -356,11 +358,14 @@ class _Txn:
             "tag": _tag(self._key, new_version, self._docs),
         }
         encoded = _canonical(body)
-        if len(encoded) > MAX_WRITE_BYTES:
+        if len(encoded) > MAX_WRITE_BYTES and not document_db.enabled(self._store.state_path):
             # Never write a state we could not load back: that would brick the
             # service (even `revoke` would fail). Keep the old, loadable state.
             raise StoreFullError("state would exceed the size limit")
-        atomic_write_bytes(self._store.state_path, encoded)
+        if document_db.enabled(self._store.state_path):
+            document_db.write(self._store.state_path, encoded)
+        else:
+            atomic_write_bytes(self._store.state_path, encode(self._store.state_path, encoded))
         self.version = new_version
         self._dirty = False
 
@@ -390,7 +395,7 @@ class FileStore:
 
         Looks where the state would be without creating or changing anything.
         """
-        return (locate_state_dir(self.directory) / STATE_FILE).is_file()
+        return document_db.exists(locate_state_dir(self.directory) / STATE_FILE)
 
     @contextlib.contextmanager
     def locked(self) -> Iterator[_Txn]:
@@ -424,15 +429,16 @@ class FileStore:
 
     def _load(self) -> tuple[bytes, int, dict]:
         self._sweep_stale_temp_files()
-        state_exists = self.state_path.exists()
+        state_exists = document_db.exists(self.state_path)
         key = self._load_key(create=not state_exists)
         if not state_exists:
             return key, 0, {}
         try:
-            size = self.state_path.stat().st_size
+            size = 0 if document_db.enabled(self.state_path) else self.state_path.stat().st_size
             if size > MAX_STATE_BYTES:
                 raise IntegrityError("state file too large")
-            raw = self.state_path.read_bytes()
+            raw = (document_db.read(self.state_path) if document_db.enabled(self.state_path) else
+                   decode(self.state_path, self.state_path.read_bytes()))
             body = json.loads(raw.decode("utf-8"))
             version, docs, tag = body["version"], body["docs"], body["tag"]
             valid_shape = (
@@ -461,7 +467,7 @@ class FileStore:
         regenerated.
         """
         try:
-            key = bytes.fromhex(self.key_path.read_text(encoding="ascii").strip())
+            key = bytes.fromhex(decode(self.key_path, self.key_path.read_bytes()).decode("ascii").strip())
             problem = None if len(key) == 32 else "unreadable"
         except FileNotFoundError:
             problem = "missing"
@@ -477,7 +483,7 @@ class FileStore:
         """Write a fresh key atomically, so a crash can never leave a partial key behind."""
         key = os.urandom(32)
         try:
-            atomic_write_bytes(self.key_path, key.hex().encode("ascii"))
+            atomic_write_bytes(self.key_path, encode(self.key_path, key.hex().encode("ascii")))
         except OSError:
             raise IntegrityError("state key could not be written") from None
         return key

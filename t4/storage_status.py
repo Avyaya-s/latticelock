@@ -42,7 +42,10 @@ def pending_audit(state_file: Path) -> dict:
     decision); the service checks it on every request.
     """
     try:
-        docs = json.loads(state_file.read_bytes())["docs"]
+        from t4.persistence import decode
+        from t4 import document_db
+        raw = document_db.read(state_file) if document_db.database(state_file).exists() else decode(state_file, state_file.read_bytes())
+        docs = json.loads(raw)["docs"]
         pending = docs.get("pending") or {}
         return {"pending_audit_entries": len(pending.get("audit", [])),
                 "pending_audit_dropped": int(pending.get("dropped", 0))}
@@ -57,12 +60,13 @@ def report(state_dir: Path, *, warn_free_mb: float = 512, critical_free_mb: floa
     audit = effective / "audit"
     usage = shutil.disk_usage(effective if effective.exists() else effective.parent)
     sizes = {
-        "state_file_bytes": _size(effective / "state.json"),
+        "state_file_bytes": sum(_size(effective / name) for name in ("state.json", "state.sqlite3", "state.sqlite3-wal")),
         "audit_log_bytes": _size(audit / "audit.jsonl"),
         "audit_checkpoints_bytes": _size(audit / "checkpoints.jsonl"),
     }
     sizes["audit_total_bytes"] = sizes["audit_log_bytes"] + sizes["audit_checkpoints_bytes"]
     logging = pending_audit(effective / "state.json")
+    sqlite = (effective / "state.sqlite3").exists()
     warnings: list[str] = []
     critical = False
     if logging["pending_audit_entries"] or logging["pending_audit_dropped"]:
@@ -83,15 +87,17 @@ def report(state_dir: Path, *, warn_free_mb: float = 512, critical_free_mb: floa
         warnings.append(f"the audit log is {sizes['audit_total_bytes'] / MB:.0f} MiB (above {warn_audit_mb:g}); "
                         "it only grows: plan archival or more space")
     if sizes["state_file_bytes"] > warn_state_mb * MB:
-        warnings.append(f"the state file is {sizes['state_file_bytes'] / MB:.1f} MiB; new writes are refused at "
-                        f"{MAX_WRITE_BYTES / MB:.0f} MiB (the revoked set is never trimmed)")
+        warnings.append(f"the state file is {sizes['state_file_bytes'] / MB:.1f} MiB; " +
+                        ("SQLite is limited by available disk space" if sqlite else
+                         f"new writes are refused at {MAX_WRITE_BYTES / MB:.0f} MiB (the revoked set is never trimmed)"))
     return {
         "state_dir": str(effective),
         **sizes,
         **logging,
         "audit_logging": "degraded" if (logging["pending_audit_entries"] or logging["pending_audit_dropped"]) else "ok",
-        "state_write_limit_bytes": MAX_WRITE_BYTES,
-        "state_limit_used_percent": round(100 * sizes["state_file_bytes"] / MAX_WRITE_BYTES, 2),
+        "storage_backend": "sqlite" if sqlite else "json",
+        "state_write_limit_bytes": None if sqlite else MAX_WRITE_BYTES,
+        "state_limit_used_percent": None if sqlite else round(100 * sizes["state_file_bytes"] / MAX_WRITE_BYTES, 2),
         "volume_free_bytes": usage.free,
         "volume_total_bytes": usage.total,
         "warnings": warnings,

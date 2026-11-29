@@ -30,8 +30,9 @@ Delivery
 Resumption and concurrency
     Each side keeps its session in one file, written atomically. Every change happens under an
     exclusive file lock with the state re-read inside the lock, so two processes on the same file
-    cannot both deliver one message. ``load`` resumes after a restart. The file is not encrypted
-    (it holds prekey secrets and unsent plaintext); a crash before a delivery is saved means the
+    cannot both deliver one message. ``load`` resumes after a restart. A deployment encryption
+    provider protects prekey secrets and unsent text in secure bridge workspaces; standalone
+    sessions default to plaintext. A crash before a delivery is saved means the
     message is delivered again later (at least once), never lost.
 """
 from __future__ import annotations
@@ -46,6 +47,7 @@ from pathlib import Path
 from demo import messaging as m
 from t4.crypto import kem, sig
 from t4.node.state import atomic_write, file_lock
+from t4.persistence import encode, decode
 
 BUNDLE_TYPE = "prekey-bundle-v2"
 ACK_TYPE = "delivery-ack-v2"
@@ -85,13 +87,13 @@ class _Side:
     @staticmethod
     def _read(path: Path) -> dict:
         try:
-            return json.loads(Path(path).read_bytes())
+            return json.loads(decode(path, Path(path).read_bytes()))
         except (OSError, ValueError):
             raise m.MessagingError("session state is unreadable") from None
 
     def _write(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(self.path, _canonical(self.state))
+        atomic_write(self.path, encode(self.path, _canonical(self.state)))
 
     @property
     def session(self) -> str:
@@ -144,6 +146,11 @@ class Receiver(_Side):
                 raise m.MessagingError("malformed envelope") from None
             if session != state["session"]:
                 raise m.MessagingError("message is for another session")
+            # An exact envelope already authenticated by this receiver needs no
+            # deleted prekey to prove itself again. Never deliver its text twice.
+            envelope_digest = digest(envelope)
+            if any(envelope_digest in known for known in state["delivered"].values()):
+                raise Duplicate("already delivered: send the acknowledgement again")
             prekey = state["prekeys"].get(prekey_id)
             if prekey is None:
                 raise m.MessagingError("unknown or already used prekey")

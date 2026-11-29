@@ -312,9 +312,12 @@ def locked(directory: Path, timeout: float = _LOCK_TIMEOUT_S) -> Iterator[None]:
 def load_signer(directory: Path | str) -> MLDSASigner | None:
     """Load the signing key pair stored in ``directory``, or ``None`` if there is none."""
     from t4.crypto import sig
+    from t4.persistence import decode
 
     folder = Path(directory)
     secret_key = read_bytes(folder / SECRET_KEY_NAME)
+    if secret_key:
+        secret_key = decode(folder / SECRET_KEY_NAME, secret_key)
     public_key = read_bytes(folder / PUBLIC_KEY_NAME)
     if not secret_key:
         return None
@@ -338,7 +341,8 @@ def load_or_create_signer(directory: Path | str) -> MLDSASigner:
         public_key, secret_key = sig.sig_keygen()
         # Public key first: the secret key file is what marks the pair as complete.
         _write_atomically(folder / PUBLIC_KEY_NAME, public_key)
-        _write_atomically(folder / SECRET_KEY_NAME, secret_key)
+        from t4.persistence import encode
+        _write_atomically(folder / SECRET_KEY_NAME, encode(folder / SECRET_KEY_NAME, secret_key))
     return MLDSASigner(public_key, secret_key)
 
 

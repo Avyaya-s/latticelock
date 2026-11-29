@@ -165,3 +165,11 @@ def test_forged_bundles_are_refused(pair):
     bundle["body"]["prekeys"]["evil"] = next(iter(bundle["body"]["prekeys"].values()))
     with pytest.raises(m.MessagingError):
         sender.accept_bundle(bundle)
+
+def test_exact_retry_gets_ack_after_receiver_restart(pair):
+    sender, receiver = pair
+    envelope = sender.send('once')
+    assert receiver.handle(envelope)[0] == 'once'
+    text, ack = Receiver.load(receiver.path).handle(envelope)
+    assert text is None and ack is not None
+    assert sender.handle_ack(ack) == [1]

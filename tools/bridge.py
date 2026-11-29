@@ -113,11 +113,12 @@ class Workspace:
 
     def __init__(self, base: Path | None = None, freshness: float = 60.0, skew: float = 2.0,
                  pins_root: Path | None = None, *, gateway_only: bool = False, secure: bool = False,
-                 callers: list[tuple[str, str, str | None, bytes]] | None = None) -> None:
+                 callers: list[tuple[str, str, str | None, bytes]] | None = None,
+                 resume: bool = False) -> None:
         # gateway_only: every change must arrive as a request signed by an enrolled caller
         # (POST /api/gateway); the direct adapter and authority routes are closed.
         self.gateway_only = gateway_only
-        self.secure = secure  # secure: encrypted backups with an OS-keystore key, or refuse to start
+        self.secure = secure  # encrypted live state and backups with OS-wrapped keys, or refuse
         # Callers enrolled from the command line with THEIR OWN public keys (they keep the secret).
         self.external_callers = list(callers or [])
         self._own_base = base is None
@@ -130,7 +131,7 @@ class Workspace:
             self.base = Path(base)
             self.base.mkdir(parents=True, exist_ok=True)
             # start() clears this folder, so never adopt one that already holds somebody's files.
-            if any(self.base.iterdir()):
+            if any(self.base.iterdir()) and not resume:
                 raise BridgeError("workspace_must_be_an_empty_folder")
         self.freshness, self.skew = freshness, skew
         self.check_count = 0
@@ -143,12 +144,88 @@ class Workspace:
         self.message_keys: dict[str, tuple] = {}
         self.message_seq: dict[str, int] = {}
         self.started_at = time.time()
+        if resume:
+            if base is None:
+                raise BridgeError("resume_requires_workspace")
+            self.resume()
+
+    def _save_workspace(self) -> None:
+        from t4.node.state import FileStore
+        with FileStore(self.base / "workspace-meta").locked() as txn:
+            txn.put("workspace", {
+                "version": 1, "world_id": self.world_id,
+                "pins_root": str(self.pins_root.resolve()), "freshness": self.freshness,
+                "skew": self.skew, "offset": self.offset, "offline": sorted(self.offline),
+                "started_at": self.started_at, "approvals": self.approvals,
+                "contents": self.contents, "devices": sorted(self.devices),
+                "gateway_only": self.gateway_only, "secure": self.secure,
+                "gateway_keys": {k: [v.hex() for v in values] for k, values in self.gateway_keys.items()},
+                "message_keys": {k: [v.hex() for v in values] for k, values in self.message_keys.items()},
+                "message_seq": self.message_seq,
+            })
+
+    def resume(self) -> None:
+        from t4.node.state import FileStore
+        from t4.node.authority import Authority
+        from t4.node.device import Device
+        from t4.node.freshness import Node
+        from t4.node.common import load_signer, open_log
+        from t4.gateway import Gateway
+        from t4.backup import Vault
+        from tools import keystore
+        if (self.base / "live-key.wrapped").exists():
+            from tools.live_storage import configure
+            try:
+                configure(self.base)
+            except (OSError, ValueError, ImportError):
+                raise BridgeError("secure_workspace_key_unavailable") from None
+        with FileStore(self.base / "workspace-meta").locked() as txn:
+            saved = txn.get("workspace")
+        if not saved or saved.get("version") != 1:
+            raise BridgeError("unsupported_workspace_metadata")
+        # A restart cannot silently weaken the saved deployment policy.
+        self.gateway_only = self.gateway_only or saved["gateway_only"]
+        self.secure = self.secure or saved["secure"]
+        if self.secure and not (self.base / "live-key.wrapped").exists():
+            raise BridgeError("workspace_needs_offline_encryption_migration")
+        if self.secure and not keystore.available():
+            raise BridgeError("secure_mode_needs_an_os_keystore")
+        for name in ("world_id", "freshness", "skew", "offset", "started_at", "approvals", "contents", "message_seq"):
+            setattr(self, name, saved[name])
+        self.pins_root = Path(saved["pins_root"])
+        self.offline = set(saved["offline"])
+        self.state = self.base / "adapter-state"
+        self.signer = load_signer()
+        logs = self.base / "logs"
+        self.vault = Vault(self.base / "vault-key", self.base / "vault-backups",
+                           key_unwrap=keystore.unwrap if keystore.available() else None)
+        self.authority = Authority(self.base / "authority", self.signer, open_log(logs / "authority"))
+        self.nodes = {name: Node(self.base / name, self.signer, open_log(logs / name)) for name in NODES}
+        self.devices = {name: Device(self.base / f"dev-{name}", self.signer) for name in saved["devices"]}
+        self.gateway = Gateway(self.base / "gateway", self.signer, open_log(logs / "gateway"))
+        for field in ("gateway_keys", "message_keys"):
+            setattr(self, field, {k: tuple(bytes.fromhex(v) for v in values) for k, values in saved[field].items()})
+        self.gateway_last = None
+        self.started = True
+        # Loading must expose damaged history, never replace it with a fresh world.
+        if any(row["result"] != "ok" for row in self.verify({})["rows"]):
+            self.started = False
+            raise BridgeError("workspace_history_failed_verification")
 
     # -- lifecycle ----------------------------------------------------------
 
     def close(self) -> None:
+        if self.started and not self._own_base:
+            self._save_workspace()
         if self._own_base:
             shutil.rmtree(self.base, ignore_errors=True)
+
+    def start_request(self) -> dict:
+        """The HTTP lifecycle route must respect the same boundary as other mutations."""
+        if self.gateway_only:
+            raise BridgeError("gateway_only_mode_restart_requires_local_operator", 403)
+        self.start()
+        return {"started": True}
 
     def now(self) -> float:
         return time.time() + self.offset
@@ -178,6 +255,12 @@ class Workspace:
             self.message_keys, self.message_seq = {}, {}
             self.started_at = time.time()
             self.state = self.base / "adapter-state"
+            if self.secure:
+                from tools.live_storage import configure
+                try:
+                    configure(self.base, create=True)
+                except (OSError, ValueError, ImportError):
+                    raise BridgeError("secure_mode_needs_the_cryptography_package_and_an_os_keystore", 500) from None
             self.state.mkdir(mode=0o700)
             os.chmod(self.state, 0o700)
             logs = self.base / "logs"
@@ -237,6 +320,9 @@ class Workspace:
                 except OSError:
                     raise BridgeError("workspace_could_not_be_made_private", 500) from None
             self.started = True
+            from t4.node.state import FileStore
+            FileStore.create(self.base / "workspace-meta", {})
+            self._save_workspace()
 
     def need_started(self) -> None:
         if not self.started:
@@ -252,8 +338,12 @@ class Workspace:
             env[name] = str(self.state)
         # The console shows the stricter setting: a protected_read challenge is answered once.
         env["TRACK4_CHALLENGE_POLICY"] = "once"
+        entry = ROOT / "track4_service.py"
+        if self.secure:
+            env["LATTICELOCK_LIVE_ROOT"] = str(self.base.resolve())
+            entry = ROOT / "tools" / "deployment_adapter.py"
         try:
-            proc = subprocess.run([sys.executable, "-B", str(ROOT / "track4_service.py")],
+            proc = subprocess.run([sys.executable, "-B", str(entry)],
                                   input=json.dumps(request).encode("utf-8"), cwd=ROOT, env=env,
                                   capture_output=True, timeout=30)
         except (OSError, subprocess.SubprocessError):
@@ -287,6 +377,7 @@ class Workspace:
             "health": self.health, "backup": self.backup, "restore": self.restore, "message": self.message,
             "revoke_key": self.revoke_key, "gateway": self.gateway_request,
             "review": self.review, "session": self.session, "archive": self.archive,
+            "session_message": self.session_message,
         }
         if name not in handlers:
             raise BridgeError("unknown_action")
@@ -295,7 +386,9 @@ class Workspace:
         with self.lock:
             self.need_started()
             try:
-                return handlers[name](body)
+                result = handlers[name](body)
+                self._save_workspace()
+                return result
             except BridgeError:
                 raise
             except Exception as error:  # noqa: BLE001 - node errors carry fixed text; anything else is generic
@@ -679,7 +772,8 @@ class Workspace:
                 {"check": "Audit logging", "result": storage["audit_logging"],
                  "why": f"{storage['pending_audit_entries']} entries waiting to be written"},
                 {"check": "State file", "result": f"{storage['state_file_bytes']} bytes",
-                 "why": f"{storage['state_limit_used_percent']}% of the write limit"},
+                 "why": ("SQLite; limited by available disk space" if storage["storage_backend"] == "sqlite" else
+                         f"{storage['state_limit_used_percent']}% of the write limit")},
                 {"check": "Audit log", "result": f"{storage['audit_total_bytes']} bytes",
                  "why": "grows without limit; archive with a pin"}]
         rows += [{"check": "Warning", "result": "", "why": warning[:300]} for warning in storage["warnings"]]
@@ -749,7 +843,8 @@ class Workspace:
             return self.adapter(request)
         authority = {"grant": self.grant, "ungrant": self.ungrant, "revoke_device": self.revoke_device,
                      "revoke_actor": self.revoke_actor, "revoke_key": self.revoke_key, "enroll": self.enroll,
-                     "backup": self.backup, "restore": self.restore}
+                     "backup": self.backup, "restore": self.restore, "rotate": self.rotate,
+                     "session_message": self.session_message}
         if op not in authority:
             return {"error": "unsupported_operation"}
         try:
@@ -767,6 +862,7 @@ class Workspace:
         with self.lock:
             self.need_started()
             reply = self.gateway.handle(body.get("signed"), self.now(), self.gateway_dispatch, self.alert_evidence)
+            self._save_workspace()
             rule = AuditLog(self.base / "logs" / "gateway", None).entries()[-1]["rule"]
         return {"reply": reply, "rule": rule}
 
@@ -862,6 +958,63 @@ class Workspace:
                  "why": f"sequence {seq} was already accepted, so a replay is refused"}]
         return {"summary": f"{sender} sent {recipient} an encrypted, signed message (demo layer, not forward secret).",
                 "rows": rows}
+
+    def session_message(self, body: dict) -> dict:
+        """Persistent application conversation; queued messages survive workspace restarts."""
+        from demo.sessions import Receiver, Sender
+        from t4.crypto import sig
+        sender, recipient = self._actor(body.get("sender")), self._actor(body.get("recipient"))
+        actors = set(OWNERS.values())
+        if sender not in actors or recipient not in actors or sender == recipient:
+            raise BridgeError("unknown_actor")
+        text = body.get("text")
+        if not isinstance(text, str) or not text or len(text) > 200:
+            raise BridgeError("bad_text")
+        folder = self.base / "conversations" / f"{sender}-{recipient}"
+        receiver_path, sender_path = folder / "receiver.json", folder / "sender.json"
+        if receiver_path.exists():
+            receiver = Receiver.load(receiver_path)
+        else:
+            sender_pk, sender_sk = sig.sig_keygen()
+            recipient_pk, recipient_sk = sig.sig_keygen()
+            # Publish both identities together in an authenticated store, so interrupted
+            # session initialization can safely resume without changing either identity.
+            from t4.node.state import FileStore
+            identity = FileStore(folder / "identity")
+            from t4 import document_db
+            if not document_db.exists(identity.directory / "state.json"):
+                identity = FileStore.create(identity.directory, {"keys": {
+                    "sender_pk": sender_pk.hex(), "sender_sk": sender_sk.hex(),
+                    "recipient_pk": recipient_pk.hex(), "recipient_sk": recipient_sk.hex()}})
+            with identity.locked() as txn:
+                keys = txn.get("keys")
+            receiver = Receiver.create(receiver_path, me=recipient, peer=sender,
+                peer_sig_public=bytes.fromhex(keys["sender_pk"]), identity_secret=bytes.fromhex(keys["recipient_sk"]))
+        if sender_path.exists():
+            outgoing = Sender.load(sender_path)
+        else:
+            from t4.node.state import FileStore
+            with FileStore(folder / "identity").locked() as txn:
+                keys = txn.get("keys")
+            outgoing = Sender.create(sender_path, me=sender, peer=recipient,
+                identity_secret=bytes.fromhex(keys["sender_sk"]), peer_sig_public=bytes.fromhex(keys["recipient_pk"]))
+        outgoing.accept_bundle(receiver.bundle())
+        delivered = 0
+        for envelope in outgoing.resend(now=self.now()):
+            received, ack = receiver.handle(envelope, now=self.now())
+            if ack:
+                outgoing.handle_ack(ack)
+            delivered += received is not None
+        envelope = outgoing.send(text, now=self.now())
+        received, ack = receiver.handle(envelope, now=self.now())
+        if ack:
+            outgoing.handle_ack(ack)
+        status = outgoing.status()
+        return {"summary": f"Persistent session: message delivered to {recipient}.",
+                "rows": [{"step": "session", "result": status["session"]},
+                         {"step": "pending acknowledgements", "result": str(status["unacknowledged"])},
+                         {"step": "retried deliveries", "result": str(delivered)},
+                         {"step": "delivery", "result": "text matches" if received == text else "pending"}]}
 
     def session(self, body: dict) -> dict:
         """Run the demo-layer session (``demo/sessions.py``): a lost and a reordered message, a
@@ -1119,7 +1272,7 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
                 return self.read_json(body)
 
             routes = {
-                "/api/start": lambda: (need(), workspace.start(), {"started": True})[2],
+                "/api/start": lambda: (need(), workspace.start_request())[1],
                 "/api/adapter": lambda: workspace.call_adapter(need()),
                 "/api/action": lambda: workspace.act(need()),
                 "/api/gateway": lambda: workspace.submit_signed(need()),
@@ -1154,12 +1307,12 @@ def make_handler(workspace: Workspace, static: Path | None, allowed_hosts: set[s
 
 
 def serve(port: int, static: Path | None, base: Path | None, start: bool, pins_root: Path | None = None,
-          gateway_only: bool = False, callers: list | None = None, secure: bool = False) -> int:
-    workspace = Workspace(base, pins_root=pins_root, gateway_only=gateway_only, callers=callers, secure=secure)
+          gateway_only: bool = False, callers: list | None = None, secure: bool = False, resume: bool = False) -> int:
+    workspace = Workspace(base, pins_root=pins_root, gateway_only=gateway_only, callers=callers, secure=secure, resume=resume)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(
         workspace, static, {f"127.0.0.1:{port}", f"localhost:{port}"}))
     try:
-        if start:
+        if start and not resume:
             print("building the synthetic workspace ...", flush=True)
             workspace.start()
         print(f"bridge ready: http://127.0.0.1:{server.server_address[1]}/  (Ctrl C stops it)", flush=True)
@@ -1179,16 +1332,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--static", default=str(ROOT / "frontend" / "dist"), help="built frontend folder")
     parser.add_argument("--workspace", help="keep the synthetic world here (default: a temporary folder)")
+    parser.add_argument("--resume", action="store_true", help="reopen --workspace without resetting its state")
+    parser.add_argument("--storage", choices=("json", "sqlite"), default="json",
+                        help="storage for new state directories; existing databases are detected automatically")
     parser.add_argument("--no-start", action="store_true", help="wait for POST /api/start")
     parser.add_argument("--pins-dir", help="persistent folder for trusted pins (default: your local app-data "
                                            "folder, latticelock/pins); never inside the workspace")
     parser.add_argument("--secure", action="store_true",
-                        help="refuse to start unless backups are encrypted with a key held by the OS keystore")
+                        help="encrypt live state, private keys and backups with OS-keystore-protected keys")
     parser.add_argument("--gateway-only", action="store_true",
                         help="close the direct adapter and authority routes; changes only via POST /api/gateway")
     parser.add_argument("--enroll-caller", action="append", default=[], metavar="NAME:ROLE[:ACTOR]=PUBKEY_FILE",
                         help="enroll a caller with its own public key file (from tools/gateway_client.py keygen)")
     args = parser.parse_args(argv)
+    if args.storage == "sqlite":
+        os.environ["LATTICELOCK_STORAGE"] = "sqlite"
     callers = []
     for spec in args.enroll_caller:
         who, _, key_file = spec.partition("=")
@@ -1200,7 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
     static = Path(args.static)
     return serve(args.port, static if static.is_dir() else None,
                  Path(args.workspace) if args.workspace else None, not args.no_start,
-                 Path(args.pins_dir) if args.pins_dir else None, args.gateway_only, callers, args.secure)
+                 Path(args.pins_dir) if args.pins_dir else None, args.gateway_only, callers, args.secure, args.resume)
 
 
 if __name__ == "__main__":

@@ -208,3 +208,53 @@ def test_an_old_pin_detects_a_rewritten_missing_or_reordered_archive(tmp_path):
     data = (first / LOG_NAME).read_bytes()
     (first / LOG_NAME).write_bytes(data.replace(b'"request_id":"r0"', b'"request_id":"zz"', 1))
     assert not verify_log(live, pin, key, store).ok
+
+def test_interrupted_copy_does_not_publish_a_partial_segment(tmp_path, monkeypatch):
+    import importlib
+    module = importlib.import_module('t4.audit.archive')
+    live, store = tmp_path / 'log', tmp_path / 'archive'
+    _add(_log(live), 1)
+    pin = _pin(live)
+    _add(_log(live), 1, start=1)
+    original = module._fsync_file
+    def fail(path):
+        raise OSError('interrupted copy')
+    monkeypatch.setattr(module, '_fsync_file', fail)
+    with pytest.raises(OSError):
+        archive(live, store)
+    monkeypatch.setattr(module, '_fsync_file', original)
+    assert archive(live, store)['segment'] == 1
+    assert verify_log(live, pin, bytes.fromhex(pin['public_key']), store).ok
+
+def test_legacy_migration_reconstructs_watermark_without_editing_source(tmp_path):
+    from t4.audit.migrate import migrate
+    from t4.audit.log import checkpoint_message
+    live, store = tmp_path / 'log', tmp_path / 'archive'
+    log = _log(live)
+    log.append(actor='a', action='revoke', target='m', decision='ok', rule='R', request_id='r', detail={'epoch': 9, 'generation': 2})
+    archive(live, store)
+    signer = load_or_create_signer(live)
+    current = json.loads((live / SEGMENT_NAME).read_bytes())
+    legacy = {k: current[k] for k in ('seq', 'hash', 'ts')}
+    legacy['sig'] = signer.sign(checkpoint_message(legacy['seq'], legacy['hash'], legacy['ts'])).hex()
+    raw = json.dumps(legacy).encode()
+    (live / SEGMENT_NAME).write_bytes(raw)
+    result = migrate(live, store, tmp_path / 'converted')
+    assert result['watermark']['epoch'] == 9
+    assert (live / SEGMENT_NAME).read_bytes() == raw
+    assert verify_log(tmp_path / 'converted/live').ok
+    assert AuditLog(tmp_path / 'converted/live', None).newest_value('epoch') == 9
+
+
+def test_migration_refuses_an_archive_pin_that_omits_its_tail(tmp_path):
+    from t4.audit.migrate import migrate
+    from t4.audit.log import AuditError
+    live, store = tmp_path / 'log', tmp_path / 'archive'
+    _add(_log(live), 1)
+    old_pin = _pin(live)
+    _add(_log(live), 1, start=1)
+    archive(live, store)
+    (store / 'segment-000001' / 'pin.json').write_text(json.dumps(old_pin))
+    with pytest.raises(AuditError, match='complete segment'):
+        migrate(live, store, tmp_path / 'converted')
+    assert not (tmp_path / 'converted' / 'migration.json').exists()

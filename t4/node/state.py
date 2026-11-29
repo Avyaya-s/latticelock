@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from t4.node.common import NodeError, canonical
+from t4.persistence import encode, decode
+from t4 import document_db
 
 KEY_NAME = "state.key"
 STATE_NAME = "state.json"
@@ -166,10 +168,10 @@ class FileStore:
         store.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         make_private(store.directory)
         with file_lock(store.directory / LOCK_NAME):
-            if (store.directory / STATE_NAME).exists() or (store.directory / KEY_NAME).exists():
+            if document_db.exists(store.directory / STATE_NAME) or (store.directory / KEY_NAME).exists():
                 raise NodeError("state already exists in this directory")
             key = secrets.token_bytes(32)
-            atomic_write(store.directory / KEY_NAME, key)
+            atomic_write(store.directory / KEY_NAME, encode(store.directory / KEY_NAME, key))
             store._write(key, 1, records)
         return store
 
@@ -193,7 +195,7 @@ class FileStore:
                     key = self._read_key()
                 except IntegrityError:
                     key = secrets.token_bytes(32)
-                    atomic_write(self.directory / KEY_NAME, key)
+                    atomic_write(self.directory / KEY_NAME, encode(self.directory / KEY_NAME, key))
                 on_key_ready()
                 self._write(key, 1, records)
 
@@ -201,8 +203,8 @@ class FileStore:
 
     def _read_key(self) -> bytes:
         try:
-            key = (self.directory / KEY_NAME).read_bytes()
-        except OSError:
+            key = decode(self.directory / KEY_NAME, (self.directory / KEY_NAME).read_bytes())
+        except (OSError, ValueError):
             raise IntegrityError("state key is missing") from None
         if len(key) != 32:
             raise IntegrityError("state key is damaged")
@@ -211,16 +213,20 @@ class FileStore:
     def _write(self, key: bytes, version: int, records: dict) -> None:
         document = {"version": version, "records": records, "tag": _tag(key, version, records)}
         encoded = canonical(document)
-        if len(encoded) > MAX_WRITE_BYTES:
+        if len(encoded) > MAX_WRITE_BYTES and not document_db.enabled(self.directory / STATE_NAME):
             # Never write a state that could not be loaded back: keep the old, loadable one.
             raise NodeError("state would exceed the size limit")
-        atomic_write(self.directory / STATE_NAME, encoded)
+        if document_db.enabled(self.directory / STATE_NAME):
+            document_db.write(self.directory / STATE_NAME, encoded)
+        else:
+            atomic_write(self.directory / STATE_NAME, encode(self.directory / STATE_NAME, encoded))
 
     def _load(self, key: bytes) -> tuple[int, dict]:
         try:
-            if (self.directory / STATE_NAME).stat().st_size > MAX_STATE_BYTES:
+            path = self.directory / STATE_NAME
+            if not document_db.enabled(path) and path.stat().st_size > MAX_STATE_BYTES:
                 raise IntegrityError("state file too large")
-            document = json.loads((self.directory / STATE_NAME).read_bytes())
+            document = json.loads(document_db.read(path) if document_db.enabled(path) else decode(path, path.read_bytes()))
             version, records, tag = document["version"], document["records"], document["tag"]
             valid = hmac.compare_digest(tag.encode("ascii"), _tag(key, version, records).encode("ascii"))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):

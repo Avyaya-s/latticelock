@@ -1,0 +1,102 @@
+{
+  "firefox": [
+    {
+      "check": "persistent-session-delivery",
+      "passed": true
+    },
+    {
+      "view": "Overview",
+      "violations": []
+    },
+    {
+      "view": "Devices",
+      "violations": []
+    },
+    {
+      "view": "Nodes",
+      "violations": []
+    },
+    {
+      "view": "Verification",
+      "violations": []
+    },
+    {
+      "view": "Audit log",
+      "violations": []
+    },
+    {
+      "check": "keyboard-dialog-focus-return",
+      "passed": true
+    },
+    {
+      "check": "reduced-motion-media",
+      "passed": true
+    },
+    {
+      "view": "Landing",
+      "violations": []
+    },
+    {
+      "check": "reduced-motion-simulation-paused",
+      "passed": true
+    },
+    {
+      "check": "mobile-no-page-overflow",
+      "passed": true
+    },
+    {
+      "check": "page-errors",
+      "errors": []
+    }
+  ],
+  "webkit": [
+    {
+      "check": "persistent-session-delivery",
+      "passed": true
+    },
+    {
+      "view": "Overview",
+      "violations": []
+    },
+    {
+      "view": "Devices",
+      "violations": []
+    },
+    {
+      "view": "Nodes",
+      "violations": []
+    },
+    {
+      "view": "Verification",
+      "violations": []
+    },
+    {
+      "view": "Audit log",
+      "violations": []
+    },
+    {
+      "check": "keyboard-dialog-focus-return",
+      "passed": true
+    },
+    {
+      "check": "reduced-motion-media",
+      "passed": true
+    },
+    {
+      "view": "Landing",
+      "violations": []
+    },
+    {
+      "check": "reduced-motion-simulation-paused",
+      "passed": true
+    },
+    {
+      "check": "mobile-no-page-overflow",
+      "passed": true
+    },
+    {
+      "check": "page-errors",
+      "errors": []
+    }
+  ]
+}

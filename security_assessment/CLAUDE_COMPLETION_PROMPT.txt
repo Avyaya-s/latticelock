@@ -1,0 +1,258 @@
+Complete the remaining Latticelock/Yugaantar work, preserving every existing workflow.
+
+Baseline audited: main, 6342f303c1188af56002f56e84dc490aae36579b, 28 November 2026.
+This is a completion and regression-fix task, not a request to redesign the judged contract.
+
+NON-NEGOTIABLE CONSTRAINTS
+
+1. Do not delete, disable, replace wholesale, or narrow any existing GitHub Actions workflow,
+   test suite, console control, CLI command, adapter operation, or operator workflow. Extend
+   existing checks where needed. Preserve setup, read, revoke, audit, protected_read, node
+   enrolment and requests, freshness enforcement, key rotation/revocation, grants, detector,
+   backup/restore, audit verification/pins/explain, archival, messaging and session demos.
+2. Keep the official five-operation adapter's JSON contract, dependency restrictions and
+   fresh-process persistence behavior compatible. Build production capabilities in a separate
+   deployment layer where the judging runtime cannot support them. Do not weaken static scans
+   or remove security assertions to accommodate new code.
+3. Preserve unrelated local work. This checkout contains untracked c5/, tests/security/,
+   Track-4-Toolkit/, worktrees, reports and scratch files. tests/security/ targets the older
+   c5/track4_service.py and its conftest changes sys.path. Do not delete that assessment copy
+   or silently treat its results as results for the current adapter.
+4. Inspect the repository's actual instructions and implementation before changing it. State
+   which features are implemented in the adapter, production deployment, library, or demo.
+   An optional helper or a happy-path demo is not evidence of a complete deployment feature.
+5. Use vetted cryptographic implementations. Do not invent a cipher, ratchet or handshake.
+   Report unavailable providers or platform validation honestly rather than substituting a
+   mock and calling the product feature complete.
+
+WHAT IS ALREADY PRESENT
+
+- Entry 1 checkpoints and append-triggered elapsed-time checkpoints in t4/audit/log.py.
+- Pin JSON files under tools.bridge.Workspace.base/pins; grants and alerts in snapshots and
+  the Overview; the README clone URL and cd command now use latticelock.
+- Optional TRACK4_CHALLENGE_POLICY=once, with a persisted but bounded challenge cache.
+- Authority.revoke_key(device, version), signed propagation to nodes, sticky node enforcement,
+  restore ledger support, and a console control.
+- Detector chaining of a slow flow with the same correlation ID for up to 600 seconds.
+- Junction refusal and tools/windows_private.py; the bridge calls that helper.
+- t4.gateway signature/role/actor/nonce checks and signed reviewer decision evidence, plus
+  synthetic console actions that demonstrate them.
+- Optional ChaCha20-Poly1305 backup encryption; its raw key is still a vault.enc file.
+- A signed-anchor log archival command. It has important security integration gaps below.
+- demo/sessions.py has signed one-time prekey bundles, outbox/ACK/resend, reordering and JSON
+  session reload. This is a prototype with reproduced correctness gaps below.
+
+FIX THESE REPRODUCED REGRESSIONS FIRST
+
+A. Archival defeats the existing state-only rollback protection.
+   Relevant code: t4/audit/archive.py:_anchor/archive; t4/audit/log.py:newest_value;
+   t4/service.py:_require_current_state; t4/consistency.py:check.
+   Reproduction on this revision:
+     setup Maya as owner of a; save state.json; revoke Maya; read is denied;
+     archive the adapter audit log; restore only the saved state.json, leaving the log,
+     keys, archive and signed segment anchor current; consistency.check reports no problems;
+     Maya's read returns allow and the body.
+   The anchor carries seq/hash/ts/signature but no trusted state epoch/generation. History
+   searches see only the now-empty live segment and lose the revocation epoch.
+   Preserve an authenticated, nondecreasing security watermark across archival and consume it
+   in both service enforcement and consistency checks. Design migration and crash ordering
+   so that partial archival never removes this protection. Test rollback immediately after
+   archive, after new entries, after repeated setup, and across multiple archived segments.
+
+B. Old outside pins are not actually checked across an archive boundary.
+   t4/audit/verify.py:compare returns false for a pin older than the segment origin, but the
+   overall report can still say ok=True and head_pinned=True. The console then describes it
+   as matching the pin. A probe pinned entry 1, archived through entry 2, and observed exactly
+   this result with a warning saying the pinned entry was not checked.
+   Implement archive-aware continuity verification through a verifiable segment manifest and
+   the relevant archived entries, or return an explicit incomplete/unverified result. Never
+   label an unperformed pin comparison as a successful match. Preserve explain/find/detector
+   access to archived history through a documented option or index. Test missing, substituted,
+   reordered and damaged segments, old pins, interrupted copies and concurrent writers.
+   Fsync archived file contents and metadata before truncating the live files. Verify recovery
+   material before using it. Preserve pending-event idempotency across segment boundaries.
+
+C. Session ACKs have no session/message identity binding.
+   demo/sessions.py:ack/handle_ack sign the peer names and sequence numbers, but no unique
+   session ID or message digest. An authentic ACK for sequence 1 from an earlier session
+   between the same identities clears a new session's undelivered sequence-1 outbox entry.
+   Bind bundles, encrypted messages, ACKs and persisted state to an authenticated unique
+   session/epoch and immutable message identity. Validate ACK shape, provenance and scope.
+   An old-session ACK must never acknowledge a new message. Preserve restart behavior.
+
+D. Delivery recovery and concurrent receivers are incomplete in the session layer.
+   If a message is delivered and its ACK is lost, resend consumes another prekey; receive
+   rejects the duplicate. With two initial prekeys, the next resend fails with no unused
+   prekeys while the original message remains unacknowledged. There is no duplicate-triggered
+   ACK recovery/transport loop. Two Receiver.load instances opened before delivery both
+   successfully return the same envelope's plaintext because read/modify/write is not locked.
+   Add a durable transactional inbox/outbox with locking across processes, retransmission and
+   duplicate ACK recovery, bounded retries/backoff, automatic authenticated prekey replenishment
+   or a suitable vetted session protocol, and clear exhausted/offline states. Test lost data,
+   lost ACKs, reordering, duplicates, concurrent processes, restart and crash at each durable
+   step. Do not claim exactly-once external application side effects without an appropriate
+   transactional application integration.
+
+COMPLETE THE REMAINING ORIGINAL ITEMS
+
+1. Actual timed checkpointing.
+   _checkpoint_due runs only from _write_entry. With two entries and the clock advanced ten
+   minutes without another append, only entry 1 is signed. Add an operator service/scheduler
+   that signs an existing unsigned tail within the configured interval even if no new request
+   arrives, plus graceful shutdown flushing. The judged adapter is one process per request:
+   either finalize its head before exit or document and supply the external lifecycle owner.
+   Coordinate with the existing audit lock and archival. Test quiet logs, process restarts,
+   multiple writers, shutdown, clock changes and checkpoint failures. Keep entry 1 signing.
+
+2. Durable external pins.
+   Workspace.close deletes the default temporary workspace, pins included. A probe created
+   six pin files and confirmed the pin directory disappeared on shutdown. Workspace.start
+   also clears its contents, and a new Workspace(existing_path) refuses a nonempty path.
+   Provide a persistent --pins-dir outside the disposable workspace and all log/state roots,
+   stable dataset/workspace identities, atomic pin advancement and explicit reopen/resume
+   support. Reset/stop/restart must not erase trusted pins or silently repin replacement keys.
+   Test default shutdown, explicit workspace reopen, resets, malformed pins, key replacement,
+   archive continuity and independent trust-root storage. Keep old CLI pin formats compatible.
+
+3. Grants and alerts: retain the existing implementation.
+   Keep snapshot validation, Overview rendering and old snapshot compatibility. Add durable
+   reviewer status/evidence to the relevant alert rather than a detached demonstration table.
+   Preserve honest provenance for imported snapshots versus locally verified evidence.
+
+4. Naming: retain the corrected clone URL and cd command.
+   Reconcile stale README statements: the blanket statement that sessions are not built
+   conflicts with the later demo coverage table, and claims that everything in t4 avoids
+   cryptography conflict with the optional import in t4/backup.py. Distinguish the adapter
+   import graph from other modules. Replace old test counts with exact-commit evidence.
+
+5. Challenge replay policy and compatibility.
+   The checked-in official validate.py explicitly does not exercise protected_read at all.
+   Its passing with TRACK4_CHALLENGE_POLICY=once does not prove anything about hidden judging
+   challenges. Keep the judged contract compatible and make the production policy explicit.
+   The strict mode currently forgets the oldest challenge after 10,000 distinct entries,
+   allowing reuse later in the same generation. Use a persistent indexed registry that
+   enforces the promised lifetime, or a documented challenge expiry protocol with fail-closed
+   capacity behavior. Preserve atomic concurrent reservation before a proof is returned.
+   Test restart, concurrency, eviction/capacity, crypto failure, setup generations, actor/asset
+   scoping and the chosen compatibility mode. Do not silently weaken a setting named once.
+
+6. Single key version revocation: preserve the implemented end-to-end path.
+   Keep sticky node revocations and vault-ledger restore protections. Expose key-version
+   revocation clearly in snapshots/UI; an enrolled device may currently show active while its
+   only usable key is revoked. Verify inactive, active and future versions, delayed/offline
+   nodes, list rollback, crash recovery and unaffected devices/other usable versions.
+
+7. Session-independent lateral movement.
+   The default DetectConfig.movement_group_by remains (actor, session_id). Two single denials
+   at different unexpected services DO already produce a movement alert in one session; the
+   same pair with a new session per request produces zero alerts. The node export maps a
+   verified device into session_id, which helps its own logs but does not fix generic input.
+   Add a stable authenticated device identity through ingest/export and an independent
+   cross-session rule, with conservative provenance-aware fallback for older practice CSVs.
+   Do not attribute unverified actor/device claims to innocent victims. Cover session churn,
+   mixed allows/denials, slow movement with different correlation IDs, shared devices and
+   authorized maintenance. Evaluate independent/adversarial held-out data, multiple seeds,
+   recall/precision, false alerts and timing; the project's own perfect generated score does
+   not establish that this requested gap is closed.
+
+8. Enforced Windows folder privacy.
+   Runtime state/node paths still inherit DACLs. The helper runs after the bridge has already
+   created secrets, and manual adapter/authority/backup paths do not automatically invoke it.
+   Worse, /inheritance:r plus /grant:r only changes the named principals: an explicit
+   BUILTIN\Users read ACE survives. The isolated probe demonstrated that surviving ACE.
+   Create/validate private roots before writing any secret, using a deployment/platform layer
+   compatible with judging restrictions. Enforce an intentional DACL allowlist, verify the
+   effective result for existing and new children, and fail closed when protection cannot be
+   established. Handle explicit broad grants, nested junctions/reparse points, ownership and
+   inherited ACLs. Test as a second ordinary Windows user and preserve POSIX behavior. Do not
+   remove static-scan restrictions merely to import subprocess/ctypes into the judged runtime.
+
+9. Production caller authentication for adapter AND authority.
+   t4.gateway is useful library code; it currently forwards adapter operations only. The
+   bridge retains /api/adapter and direct authority actions via /api/action, and holds all
+   synthetic callers' private keys itself. Selecting a caller in that console proves only
+   the demonstration, not authentication of the browser operator. There is no production
+   gateway service or authenticated authority dispatcher.
+   Supply a deployable, authenticated front door with caller-held signing credentials,
+   role/actor/command binding, durable replay prevention, caller revocation/key rotation,
+   enrollment administration, rate limits and authenticated transport. Cover grant/ungrant,
+   actor/device/key revocation, rotation, backup/restore and reviewer operations. Separate the
+   explicitly synthetic local console from production access. Prevent network bypass of the
+   gateway while keeping the organizer's direct adapter available for judging. Test forged,
+   expired, replayed and cross-role commands and all protected authority operations.
+
+10. Live encryption at rest and keys outside plain files.
+   Current state/file bodies, node/device secrets, session secrets and pending-message plaintext
+   remain readable JSON. Backup encryption is optional; vault.enc is a raw key on disk and
+   the bridge falls back to unencrypted backups if the optional dependency is unavailable.
+   Add an authenticated live-storage encryption envelope and a real OS-keystore-backed key
+   provider (Windows DPAPI/CNG or an appropriate platform provider), with optional TPM/HSM
+   wrapping integration where available. A normal directory containing the raw KEK is not a
+   keystore. Use vetted AEAD, version/key IDs, safe nonce management, migration, rotation,
+   backup and recovery. In secure deployment mode, missing keys/provider/cipher must fail
+   closed rather than downgrade. Preserve the judged minimal-runtime mode separately and
+   clearly label its limits. Test wrong/missing key, tampering, migration/restart, disk
+   copies without keys and encrypted backup restore. Describe the limits of deleting keys
+   from Python objects, old filesystem blocks, snapshots and historical backups honestly.
+
+11. Scalable transactional storage.
+   t4/store.py and t4/node/state.py still rewrite complete JSON documents. SQLite is absent;
+   48 MiB write/64 MiB load limits and growing revocation sets remain. Archive alone does not
+   fix this. Introduce indexed transactional storage behind existing interfaces with migration
+   and recovery, preserving durable revocations, replay state, audit queues and fail-closed
+   semantics. Coordinate security state and audit using a durable outbox. Establish an explicit
+   revocation capacity policy that never forgets active revocations to save space. Benchmark
+   realistic large state, concurrency, cold-process reads and sustained writes, and test
+   capacity/ENOSPC/partial failure. Complete archive retention/indexing/verification as above.
+
+12. Forward secrecy, delivery and sessions as a connected product workflow.
+   Keep the demo, but integrate a supported session/transport lifecycle into the application
+   after fixing ACK and concurrency defects. Authenticate identity/prekey distribution,
+   replenish keys safely, bound persistent state, resume safely, and exercise disconnects,
+   crashes and message expiry. State precisely which delivered-message compromise scenario
+   the prekey scheme covers; it is not a ratchet or post-compromise recovery. Use an established
+   vetted protocol/library for stronger guarantees. Add adversarial protocol review/tests.
+
+13. Complete the Aigent reviewer/client integration.
+   Signed reviewer decisions and console-to-gateway demo calls now exist. Do not rebuild or
+   remove them. What is missing is a complete authenticated application flow: alert ingestion,
+   evidence inspection, caller-held reviewer identity, decision signatures bound to an actual
+   alert/evidence hash, gateway submission, server-side re-verification, durable reviewer
+   status and an auditable policy for conflicting/repeated decisions. Do not silently turn an
+   approval into a permission grant without explicit authorization. Test nonexistent alerts,
+   stale/replayed/conflicting decisions, untrusted reviewers, restart and offline retry.
+
+VALIDATION, CI AND DOCUMENTATION
+
+- Fix test collection/import isolation without dropping tests. Bare pytest currently collides
+  between tests/security/test_independent.py and tests/security_indep/test_independent.py.
+  The former is untracked and deliberately targets c5; isolate its entrypoint and imports so
+  the current-code suite and historical assessment can both be run accurately. Do not hide
+  a real failure with a broad ignore or weaken a previously enforced invariant.
+- Retain .github/workflows/tests.yml. Add jobs/steps for frontend typecheck, all frontend tests
+  and production build; official toolkit validation with a pinned sibling checkout; and
+  browser/accessibility checks. Keep Linux/Windows backend, dependency, attack and end-to-end
+  checks. Validate final committed code, not only an earlier revision.
+- Reduced-motion CSS/hooks exist, but Firefox, Safari/WebKit and screen readers were not
+  verified by this audit. Add browser checks, keyboard/focus/error/status/contrast checks and
+  an honest manual screen-reader verification record. Test reduced motion both at initial
+  load and after a runtime preference change: RevocationLab initializes running from reduced
+  once, so changing the OS preference later does not currently stop its timer.
+- Update the README, brief/coverage documentation and threat model with deployment boundaries,
+  data/key lifecycle, archive trust, caller identity and session guarantees. Keep all existing
+  operator instructions usable. Publish test evidence with commit, platform, dependencies,
+  commands, counts, skips and remaining limitations.
+
+ACCEPTANCE AND HANDOFF
+
+Before declaring completion, convert every reproduced issue above into a meaningful regression
+test and run the final backend suite, official validator, selfattack, end-to-end checks,
+frontend check/test/build, secure deployment integration tests and platform/browser checks.
+Use the existing isolated probe at tmp/feature_audit_probes.py and its JSONL output as evidence,
+not as a substitute for permanent regression coverage. That probe intentionally demonstrates
+current bad behavior and is an audit artifact, not a passing security test suite.
+
+Deliver a 13-row feature matrix with source/test references, a focused summary of the critical
+regression fixes, migration/rollback instructions, measured scalability evidence and exact
+validation results. List any genuinely incomplete deployment/platform work explicitly. Confirm
+that all existing workflows remain and that no test or security gate was removed to get green.

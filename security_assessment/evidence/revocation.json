@@ -1,0 +1,49 @@
+{
+  "units": "simulated seconds; probe interval 1 second, final probe at 12.01",
+  "T": 10,
+  "s": 2,
+  "bound": 12,
+  "samples": [
+    {
+      "clock_offset": -2,
+      "first_observed_denial_s": {
+        "immediate": 0,
+        "delayed": 4,
+        "never": 12
+      }
+    },
+    {
+      "clock_offset": 0,
+      "first_observed_denial_s": {
+        "immediate": 0,
+        "delayed": 4,
+        "never": 10
+      }
+    },
+    {
+      "clock_offset": 2,
+      "first_observed_denial_s": {
+        "immediate": 0,
+        "delayed": 4,
+        "never": 8
+      }
+    }
+  ],
+  "summary": {
+    "immediate": {
+      "min": 0,
+      "median": 0,
+      "max": 0
+    },
+    "delayed": {
+      "min": 4,
+      "median": 4,
+      "max": 4
+    },
+    "never": {
+      "min": 8,
+      "median": 10,
+      "max": 12
+    }
+  }
+}

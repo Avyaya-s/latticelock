@@ -23,6 +23,7 @@ def double(tmp_path, monkeypatch):
     for package in ("crypto", "audit"):
         shutil.copytree(ROOT / "t4" / package, tmp_path / "t4" / package,
                         ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copyfile(ROOT / "t4" / "persistence.py", tmp_path / "t4" / "persistence.py")
     monkeypatch.setenv("DOUBLE_REPO", str(tmp_path))
     monkeypatch.delenv("DOUBLE_FLAW", raising=False)
     return tmp_path / "track4_service.py"
