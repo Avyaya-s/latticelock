@@ -15,6 +15,9 @@ python tools/bridge.py --workspace C:/private/latticelock --resume
 Install `requirements-demo.txt` first. Secure mode requires Windows DPAPI and refuses
 to downgrade if the keystore, ciphertext or key is unavailable. Saved gateway-only
 and secure policies remain enabled after resume. Pins stay in their separate folder.
+A plaintext workspace saves only the public keys of its demo gateway callers; on resume
+each gets a new key (logged as `GW-ROTATE-CALLER`), and earlier decisions still verify
+against the retired public keys. Only secure mode saves those secret keys, encrypted.
 An old workspace without workspace metadata cannot be reopened by guessing missing
 application state. Adding `--secure` to a plaintext workspace is refused; it does not
 silently claim to encrypt existing files.
@@ -24,14 +27,18 @@ leaf records, atomic transactions and incremental writes, removing the JSON size
 ceiling. Integrity verification still reconstructs the complete state, so reads and
 HMAC work remain proportional to state size. It is not yet a constant-time database
 query implementation. To convert an existing plaintext state directory, stop its
-writers, run `python -m t4.document_db PATH/state.json`, then restart. The original
-JSON remains untouched as rollback evidence; the database takes precedence. Do not
-delete the database to roll back after new mutations: that would lose those mutations.
+writers, run `python -m t4.document_db PATH/state.json`, then restart. After the
+database verifies, the original JSON is renamed to `state.json.migrated` (bytes
+unchanged), so deleting the database can never quietly revive it: a missing database
+is a missing state and fails closed. To roll back before any new mutation, stop writers,
+remove `state.sqlite3*` and rename the file back; after new mutations that would lose them.
+SQLite is imported only when a directory actually uses it, so JSON deployments (and the
+judged adapter) never load it.
 
 For older audit archives, stop log writers and run:
 
 ```powershell
-python -m t4.audit.migrate --live OLD_LOG --archive OLD_ARCHIVES --out NEW_OUTPUT
+python tools/migrate_audit.py --live OLD_LOG --archive OLD_ARCHIVES --out NEW_OUTPUT
 ```
 
 This validates signatures and segment continuity, rebuilds signed continuity anchors

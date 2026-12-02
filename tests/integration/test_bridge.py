@@ -568,6 +568,32 @@ def test_persistent_workspace_resumes_without_reset(tmp_path):
         second.close()
 
 
+def test_a_plaintext_workspace_never_writes_demo_secret_keys(tmp_path):
+    base = tmp_path / 'plain'
+    first = Workspace(base, pins_root=tmp_path / 'pins')
+    first.start()
+    for _ in range(5):  # five denials raise a real alert to review
+        first.call_adapter({"op": "read", "actor": "eve", "asset": "plan", "request_id": "x"})
+    alert = next(a for a in first.snapshot()["alerts"] if a["rule"] == "GRD-REPEATED-DENIAL")
+    first.act({'name': 'review', 'alert_id': alert['id'], 'verdict': 'approve', 'reason': 'checked'})
+    old = {caller: keys[1].hex() for caller, keys in first.gateway_keys.items()}
+    first.close()
+    meta = b"".join(p.read_bytes() for p in (base / 'workspace-meta').iterdir() if p.is_file())
+    assert old and not any(secret.encode() in meta for secret in old.values())
+    second = Workspace(base, resume=True)
+    try:
+        # Each demo caller got a new key (logged as GW-ROTATE-CALLER) and still works after the restart.
+        assert second.gateway_keys.keys() == old.keys()
+        assert all(second.gateway_keys[c][1].hex() != old[c] for c in old)
+        reply = second.act({'name': 'gateway', 'caller': 'maya-app', 'op': 'read', 'actor': 'maya', 'asset': 'plan'})
+        assert reply['rows'][0]['rule'] == 'GW-FORWARDED'
+        rows = second.act({'name': 'review', 'alert_id': alert['id'], 'verdict': 'reject', 'reason': 'second look'})['rows']
+        assert len(rows) == 2 and all(row['signature'] == 'valid' for row in rows)  # the old decision still verifies
+        assert second.verify({})['summary'] == 'Every log verifies.'
+    finally:
+        second.close()
+
+
 def test_encrypted_sqlite_workspace_and_session_resume(tmp_path, monkeypatch):
     pytest.importorskip("cryptography")
     from tools import keystore

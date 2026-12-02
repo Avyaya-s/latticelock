@@ -226,6 +226,43 @@ def test_interrupted_copy_does_not_publish_a_partial_segment(tmp_path, monkeypat
     assert archive(live, store)['segment'] == 1
     assert verify_log(live, pin, bytes.fromhex(pin['public_key']), store).ok
 
+def _private():
+    """The operator tool's privacy step (tools/), passed in: t4/ never imports tools/."""
+    import os
+
+    if os.name != "nt":
+        return None
+    from tools.windows_private import make_private
+
+    return make_private
+
+
+def test_migration_on_windows_needs_the_private_folder_step(tmp_path):
+    import os
+
+    from t4.audit.log import AuditError
+    from t4.audit.migrate import migrate
+
+    if os.name != "nt":
+        pytest.skip("Windows-only refusal")
+    live, store = tmp_path / 'log', tmp_path / 'archive'
+    _add(_log(live), 1)
+    archive(live, store)
+    with pytest.raises(AuditError, match="migrate_audit"):
+        migrate(live, store, tmp_path / 'converted')
+    assert not (tmp_path / 'converted').exists()
+
+
+def test_t4_does_not_import_tools():
+    import pathlib
+    import re
+
+    root = pathlib.Path(__file__).resolve().parents[2] / "t4"
+    found = [str(p) for p in root.rglob("*.py")
+             if re.search(r"^\s*(from|import) tools", p.read_text(encoding="utf-8"), re.M)]
+    assert found == []
+
+
 def test_legacy_migration_reconstructs_watermark_without_editing_source(tmp_path):
     from t4.audit.migrate import migrate
     from t4.audit.log import checkpoint_message
@@ -239,7 +276,7 @@ def test_legacy_migration_reconstructs_watermark_without_editing_source(tmp_path
     legacy['sig'] = signer.sign(checkpoint_message(legacy['seq'], legacy['hash'], legacy['ts'])).hex()
     raw = json.dumps(legacy).encode()
     (live / SEGMENT_NAME).write_bytes(raw)
-    result = migrate(live, store, tmp_path / 'converted')
+    result = migrate(live, store, tmp_path / 'converted', make_private=_private())
     assert result['watermark']['epoch'] == 9
     assert (live / SEGMENT_NAME).read_bytes() == raw
     assert verify_log(tmp_path / 'converted/live').ok
@@ -256,5 +293,5 @@ def test_migration_refuses_an_archive_pin_that_omits_its_tail(tmp_path):
     archive(live, store)
     (store / 'segment-000001' / 'pin.json').write_text(json.dumps(old_pin))
     with pytest.raises(AuditError, match='complete segment'):
-        migrate(live, store, tmp_path / 'converted')
+        migrate(live, store, tmp_path / 'converted', make_private=_private())
     assert not (tmp_path / 'converted' / 'migration.json').exists()

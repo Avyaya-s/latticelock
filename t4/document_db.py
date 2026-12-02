@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sqlite3
 
 from t4.persistence import encode, decode
 
@@ -26,6 +25,8 @@ def exists(path):
 
 
 def _connect(path, *, readonly=False):
+    import sqlite3  # only when a database is used: JSON deployments never load it
+
     if readonly:
         return sqlite3.connect(database(path).resolve().as_uri() + "?mode=ro",
                                uri=True, timeout=15, isolation_level=None)
@@ -69,6 +70,8 @@ def write(path, raw):
 
 
 def read(path):
+    import sqlite3
+
     try:
         return _read(path)
     except sqlite3.Error:
@@ -99,10 +102,12 @@ def _read(path):
 
 
 def migrate(path):
-    """Offline JSON-to-SQLite conversion. Keep the original file as rollback evidence.
+    """Offline JSON-to-SQLite conversion. Stop all users of this directory first.
 
-    Stop all users of this directory first. The database takes precedence once
-    published; the JSON source is never modified or deleted by this command.
+    After the database verifies, the JSON file is renamed to ``state.json.migrated``
+    (its bytes are kept as evidence). Left in place, it would become the live state
+    again if the database were deleted, silently undoing every later change; renamed,
+    a missing database is a missing state and fails closed.
     """
     path = Path(path)
     if database(path).exists():
@@ -123,7 +128,12 @@ def migrate(path):
     write(path, raw)
     if json.loads(read(path)) != document:
         raise ValueError("migration verification failed")
+    os.replace(path, migrated(path))
     return database(path)
+
+
+def migrated(path):
+    return Path(path).with_name(Path(path).name + ".migrated")
 
 
 if __name__ == "__main__":

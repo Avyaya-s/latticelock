@@ -142,6 +142,7 @@ class Workspace:
         self.checks: list[dict] = []
         self.approvals: dict[str, dict] = {}
         self.message_keys: dict[str, tuple] = {}
+        self.gateway_retired: dict[str, list[str]] = {}  # earlier public keys of demo callers (hex)
         self.message_seq: dict[str, int] = {}
         self.started_at = time.time()
         if resume:
@@ -159,8 +160,13 @@ class Workspace:
                 "started_at": self.started_at, "approvals": self.approvals,
                 "contents": self.contents, "devices": sorted(self.devices),
                 "gateway_only": self.gateway_only, "secure": self.secure,
-                "gateway_keys": {k: [v.hex() for v in values] for k, values in self.gateway_keys.items()},
-                "message_keys": {k: [v.hex() for v in values] for k, values in self.message_keys.items()},
+                # Secret keys only when the metadata is encrypted (secure mode). A plaintext
+                # workspace keeps public keys; on resume its demo callers get new keys.
+                **({"gateway_keys": {k: [v.hex() for v in values] for k, values in self.gateway_keys.items()},
+                    "message_keys": {k: [v.hex() for v in values] for k, values in self.message_keys.items()}}
+                   if self.secure else
+                   {"gateway_public": {k: values[0].hex() for k, values in self.gateway_keys.items()}}),
+                "gateway_retired": self.gateway_retired,
                 "message_seq": self.message_seq,
             })
 
@@ -169,7 +175,7 @@ class Workspace:
         from t4.node.authority import Authority
         from t4.node.device import Device
         from t4.node.freshness import Node
-        from t4.node.common import load_signer, open_log
+        from t4.node.common import NodeError, load_signer, open_log
         from t4.gateway import Gateway
         from t4.backup import Vault
         from tools import keystore
@@ -203,14 +209,32 @@ class Workspace:
         self.nodes = {name: Node(self.base / name, self.signer, open_log(logs / name)) for name in NODES}
         self.devices = {name: Device(self.base / f"dev-{name}", self.signer) for name in saved["devices"]}
         self.gateway = Gateway(self.base / "gateway", self.signer, open_log(logs / "gateway"))
-        for field in ("gateway_keys", "message_keys"):
-            setattr(self, field, {k: tuple(bytes.fromhex(v) for v in values) for k, values in saved[field].items()})
+        self.gateway_retired = {k: list(v) for k, v in saved.get("gateway_retired", {}).items()}
+        self.message_keys = {k: tuple(bytes.fromhex(v) for v in values)
+                             for k, values in saved.get("message_keys", {}).items()}
+        if "gateway_keys" in saved:
+            self.gateway_keys = {k: tuple(bytes.fromhex(v) for v in values) for k, values in saved["gateway_keys"].items()}
+        else:
+            self.gateway_keys = {}
         self.gateway_last = None
         self.started = True
         # Loading must expose damaged history, never replace it with a fresh world.
         if any(row["result"] != "ok" for row in self.verify({})["rows"]):
             self.started = False
             raise BridgeError("workspace_history_failed_verification")
+        if "gateway_keys" not in saved:
+            # No secret keys were saved (plaintext workspace): give each demo caller a new key,
+            # logged by the gateway, only after the history verified. The old public key is
+            # kept so decisions it signed still verify.
+            for caller, public_hex in saved.get("gateway_public", {}).items():
+                public_key, secret_key = self.signer.sig_keygen()
+                try:
+                    self.gateway.rotate_caller(caller, public_key)
+                except NodeError:
+                    continue  # a revoked caller stays without a key
+                self.gateway_retired.setdefault(caller, []).append(public_hex)
+                self.gateway_keys[caller] = (public_key, secret_key)
+            self._save_workspace()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -299,7 +323,7 @@ class Workspace:
             from t4.gateway import Gateway
 
             self.gateway = Gateway.create(self.base / "gateway", self.signer, open_log(logs / "gateway"))
-            self.gateway_keys, self.gateway_last = {}, None
+            self.gateway_keys, self.gateway_last, self.gateway_retired = {}, None, {}
             for caller, role, actor in GATEWAY_CALLERS:
                 public_key, secret_key = self.signer.sig_keygen()
                 self.gateway.enroll(caller, role, public_key, actor=actor)
@@ -902,8 +926,10 @@ class Workspace:
         rows = []
         found = AuditLog(self.base / "logs" / "gateway", None).find(action="review")
         for entry in found:
-            good = verify_decision(self.signer, self.gateway_keys[entry["actor"]][0], entry) \
-                if entry["actor"] in self.gateway_keys else False
+            keys = [bytes.fromhex(k) for k in self.gateway_retired.get(entry["actor"], [])]
+            if entry["actor"] in self.gateway_keys:
+                keys.append(self.gateway_keys[entry["actor"]][0])
+            good = any(verify_decision(self.signer, key, entry) for key in keys)
             rows.append({"alert": entry["target"], "verdict": entry["decision"], "reviewer": entry["actor"],
                          "signature": "valid" if good else "INVALID", "why": entry["detail"].get("reason", "")})
         return {"summary": f"Decision {rule}: {verdict} on {alert_id}, signed by reviewer-ana.", "rows": rows}

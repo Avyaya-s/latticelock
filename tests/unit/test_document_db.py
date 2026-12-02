@@ -64,7 +64,8 @@ def test_migration_preserves_original_and_reopens(tmp_path, monkeypatch):
     path = store.directory / "state.json"
     original = path.read_bytes()
     document_db.migrate(path)
-    assert path.read_bytes() == original
+    # The JSON is kept as evidence but moved out of the way: it can no longer become the state.
+    assert not path.exists() and document_db.migrated(path).read_bytes() == original
     with store.locked() as txn:
         assert txn.get("record")["revoked"] == {"a": 1}
         txn.put("record", {"revoked": {"a": 1, "b": 2}})
@@ -77,3 +78,32 @@ def test_missing_database_read_does_not_create_one(tmp_path):
     with pytest.raises(ValueError, match="unreadable"):
         document_db.read(path)
     assert not document_db.database(path).exists()
+
+
+def test_deleting_the_database_after_migration_does_not_revive_the_old_json(tmp_path, monkeypatch):
+    from t4.api import IntegrityError
+    from t4.node.common import NodeError
+    from t4.node.state import FileStore
+
+    monkeypatch.delenv("LATTICELOCK_STORAGE", raising=False)
+    store = FileStore.create(tmp_path / "node", {"record": {"revoked": {}}})
+    path = store.directory / "state.json"
+    document_db.migrate(path)
+    with store.locked() as txn:
+        txn.put("record", {"revoked": {"a": 1}})
+    for leftover in store.directory.glob("state.sqlite3*"):
+        leftover.unlink()
+    with pytest.raises((IntegrityError, NodeError)):
+        with store.locked() as txn:
+            txn.get("record")
+
+
+def test_json_state_never_loads_sqlite():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    out = subprocess.run([sys.executable, "-B", "-c", "import sys, t4.store, t4.node.state, t4.service; "
+                          "print('sqlite3' in sys.modules)"], cwd=root, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
